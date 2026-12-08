@@ -1,4 +1,0 @@
-CoreBlock — İlk GitHub gönderimi
-İstek: Projeyi https://github.com/akiyorm/CoreBlock.git adresine göndermek.
-İlk commit için mevcut master dalı kullanıldı. Kapsam, Rust çalışma alanını, proje yönergelerini, skill dosyalarını ve Türkçe raporları içerir. Git’in yok saydığı target ve dist dizinleri kapsam dışındadır.
-Gönderim öncesi kontrol: origin adresi doğrulandı ve uzak dal sorgusu boş döndü. Gönderim işlemi uygulama kodunda değişiklik gerektirmedi. Derleme ve uygulama testleri çalıştırılmadı.

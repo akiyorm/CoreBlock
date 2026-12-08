@@ -1,9 +1,0 @@
-CoreBlock | Rust hata inceleme rehberinin güncellenmesi
-
-Güncellenen dosya: .agents/skills/rust-auditor-debugger/SKILL.md
-
-Kök neden analizinde dört yol tanımlandı. Veri akışı girişten normalizasyona, politika kararına ve cevaba kadar izleniyor. Kural değişikliklerinde imzalı disk kaydı, etkin DomainSet ve IPC onayı aynı işlem üzerinden karşılaştırılıyor. Eşzamanlılıkta kilit sahibi, bekleyen iş ve kapanışta beklemeyi sonlandıran olay aranıyor. Protokol incelemesinde parçalı okumalar, artan baytlar, uzunluk ve süre sınırları ile bağlanılan hedef ele alınıyor.
-
-Rust düzeltmeleri için doğrulanmış alan adı türü ve kilit durumları, salt okunur girdilerin ödünç alınması ve işçi iş parçacığına sahiplik aktarımı örneklendirildi. Hata türleri, çağıranın farklı kurtarma davranışlarına göre tasarlanıyor. thiserror mevcut çekirdek bağımlılıkları arasında bulunmadığı için uygun durumda değerlendirilecek bir seçenek olarak yazıldı. IPC uyumluluğu ve alttaki G/Ç hatasının korunması vurgulandı.
-
-Doğrulama: quick_validate.py başarılı. Skill tek dosyada ve üstbilgi dahil 399 kelime. Çalışma skill metniyle sınırlıydı. Uygulama çalıştırılmadı.

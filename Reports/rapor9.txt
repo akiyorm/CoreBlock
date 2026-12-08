@@ -1,8 +1,0 @@
-CoreBlock — Proje anayasası
-Proje kökünde AGENTS.md oluşturuldu. Belge, iki Rust crate’inin sorumluluklarını, tarayıcı ve proxy davranışını, kilit ve kayıt bütünlüğünü, Windows hizmetinin ve Registry değişikliklerinin yaşam döngüsünü tanımlar. Göreve göre kullanılacak yerel skill’leri, masaüstü sınırlarını ve doğrulama adımlarını belirtir.
-
-Tamamlanan her proje görevi için C:\Projects\CoreBlock\Reports altında UTF-8 Türkçe özet yazılması kurala bağlandı. Yeni rapor, bu klasördeki en büyük rapor numarasını izler. Aynı anda yazan iki işlem önceki raporların üzerine yazamaz.
-
-Doğrulama: AGENTS.md içindeki altı skill adı ve bunların SKILL.md yolları, rapor hedefi, adlandırma ve temel ürün sabitleri kontrol edildi. Değişiklik belgelendirme kapsamındaydı; derleme, test veya canlı servis çalıştırılmadı.
-
-Açık fark: Cargo.toml satır 6 çalışma alanı sürümünü 0.1.0 olarak tanımlıyor. Anayasanın hedefi v1.0.0. Bu görevde paket sürümü değiştirilmedi.

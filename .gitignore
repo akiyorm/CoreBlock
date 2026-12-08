@@ -2,3 +2,8 @@
 /dist
 *.pdb
 *.log
+
+/Reports/
+/.agents/
+/[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+*-plugin/
