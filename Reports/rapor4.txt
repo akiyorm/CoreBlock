@@ -1,0 +1,13 @@
+COREBLOCK — RUST BECERİLERİ
+8 Aralık 2026
+
+C:\Projects\CoreBlock\.agents\skills altına dört yeni SKILL.md eklendi.
+
+• coreblock-architect, Rust paketlerinin sorumluluklarını, ürün sözleşmelerini ve göreve uygun beceriyi seçme kurallarını tanımlar.
+• win32-systems-auditor, servis hazırlığını, Registry yedeğini ve geri almayı, named pipe yetkilerini ve Win32 kaynak ömrünü ele alır.
+• network-protocol-inspector, HTTP, CONNECT, SNI ve SOCKS5 akışlarında hedef doğrulamasını, bayt sınırlarını, zaman aşımını ve geri dönüş davranışını ele alır.
+• concurrency-state-reviewer, tek yazıcıyı, yapılandırma kaydını, kilit geçişlerini ve eski arayüz yanıtlarının yönetimini ele alır.
+
+Her beceri tek dosyadan oluşur. Dosyalar 275 ile 316 kelime aralığındadır. Mimari beceri yalnızca görevin gerektirdiği uzmanlığı yüklemeye yönlendirir. İçerik önceliği servis, ağ ve kalıcı durum doğruluğudur. Arayüz kuralları servis davranışını doğru yansıtmak ve ana iş parçacığını boş tutmakla sınırlıdır.
+
+Dört dosyanın UTF-8 kodlaması, YAML üstbilgi biçimi, klasörle eşleşen adları ve uzmanlık başvuruları kontrol edildi. Yerel Python'da PyYAML bulunmadığı için skill-creator doğrulayıcısı çalıştırılamadı. Dosya kontrolleri PowerShell ile tamamlandı. Mevcut rust-skills dosyasının SHA-256 değeri işlem öncesi ve sonrasında aynıdır. Bu görev beceri belgelerini kapsadığı için Rust derleme ve çalışma zamanı testleri uygulanmadı.

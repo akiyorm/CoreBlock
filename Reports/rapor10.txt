@@ -1,0 +1,3 @@
+CoreBlock — Git uzak depo bağlantısı
+Proje kökünde mevcut bir Git deposu bulundu. .git/config dosyasına origin olarak https://github.com/akiyorm/CoreBlock.git eklendi. Git üzerinden hem alma hem gönderme adresi doğrulandı. Uzak depoya salt okunur erişim başarılı oldu ve uzak dal listesi boş döndü.
+Yerel dal master. Henüz commit yok. Bu görevde commit veya push yapılmadı.

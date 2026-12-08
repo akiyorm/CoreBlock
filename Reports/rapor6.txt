@@ -1,0 +1,20 @@
+CoreBlock | Proje skill’lerinin amaca uygunluğu
+
+Kapsam
+.agents/skills altındaki dokuz klasörde sekiz SKILL.md ve Superpowers katkı yönergesi bulundu. Dosyalar değerlendirme malzemesi olarak okundu. Değerlendirme ürün doğruluğu, Rust backend odağı ve gereksiz bağlam maliyetini esas alır. Uygulama çalıştırılmadı ve proje dosyaları değiştirilmedi.
+
+Backend için önerilen kullanım
+1. coreblock-architect — Tut. İki crate arasındaki sorumlulukları, alan adı engelleme modelini, IPC ve kayıt biçiminin uyumluluğunu korur. İlgili uzmana yönlendirir. Proje yönergesinde eski .opencode yolu geçerken güncel dosya .agents/skills/coreblock-architect/SKILL.md altındadır.
+2. win32-systems-auditor — İlgili işte kullan. SCM hazır durumu, HKLM politikalarının geri alınması, Named Pipe yetkileri ve Win32 kaynak ömrü için somut kontroller sağlar. Özellikle geri yüklemenin yarıda kalması ve proxy dinlemeye başlamadan tarayıcının yönlendirilmesi gibi hatalara odaklanır.
+3. network-protocol-inspector — İlgili işte kullan. CONNECT öncesi hedef kararı, ileri okunan baytların korunması, parçalanmış ClientHello ve aşama zaman sınırları doğrudan proxy doğruluğunu etkiler. SOCKS5 yanıtında ayrılmış RSV baytını açıkça saymaması küçük bir kapsam boşluğudur.
+4. concurrency-state-reviewer — İlgili işte kullan. Disk ve bellek durumunun birlikte güncellenmesi, süreçler arası tek yazıcı, gecikmeli kilit açma ve eski durum yanıtlarının yeni sonuçların üzerine yazması için somut doğruluk koşulları verir.
+5. rust-skills — İleri Rust sorunlarında başvuru kaynağı olarak tut. Giriş dizini 4.220 kelimedir. Ownership, lifetime veya Send/Sync sorununda ilgili kurallar değerlidir. Açıklaması yükleme koşulunu dar tutsa da içerideki görev tablosu basit bir fonksiyondan genel kod incelemesine kadar genişler.
+
+Genel iş akışları
+6. brainstorming — Belirsiz, ürün kararı gerektiren işlerde isteğe bağlı. Mevcut tanım her davranış değişikliğini kapsıyor. Tasarım belgesi, onay, commit ve plan devri sıradan bir backend hatası için ek yük. Kaynak: brainstorming/SKILL.md satır 3, 31–32 ve 246.
+7. writing-plans — Çok aşamalı ve başka bir geliştiriciye devredilecek değişikliklerde yararlı. Kısa düzeltmelerde ayrı plan dosyası ve sık commit yönlendirmesi maliyetli. Uygulama için işaret ettiği iki uzmanlık bu dizinde yok. Kaynak: writing-plans/SKILL.md satır 10–16, 59 ve 201–204.
+8. writing-skills — Skill geliştirme ve davranış değerlendirmesi için kullanılır. Ürün backend görevlerinde gereksiz. Talimat varyantlarını tekrarlı karşılaştırma yaklaşımı, ancak skill kalitesini ölçme işi varsa anlamlıdır. Önkoşul olarak andığı test-driven-development bu dizinde yok. Kaynak: writing-skills/SKILL.md satır 3, 18 ve 301.
+9. superpowers — Klasörde yalnız AGENTS.md var. Superpowers deposuna dış katkı ve PR kurallarını anlatır. CoreBlock için bağımsız skill girişi veya genel proje kuralı olarak kullanım amacı yoktur.
+
+Maliyet ve karar
+Dört projeye özel SKILL.md toplam 1.203 kelime. Tek başına brainstorming 2.658 kelime. Bu değerler kelime sayısıdır. Gerçek oturum token tüketimi ölçülmedi. Önerilen olağan akış mimari rehber ve görevin gerektirdiği uzmanlıktır. Alanlar arası değişiklikte birkaç uzmanlık birlikte kullanılabilir. Diskteki referans dosyalarının sayısı tek başına oturum maliyetini göstermez. Günlük backend geliştirmesi için ek bir skill ihtiyacı saptanmadı.

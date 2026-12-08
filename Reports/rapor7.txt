@@ -1,0 +1,6 @@
+CoreBlock | Rust backend hata inceleme skill’i
+Dosya: C:\Projects\CoreBlock\.agents\skills\rust-auditor-debugger\SKILL.md
+
+Tek dosyalık rehber, belirli bir aksaklığı veya adı verilmiş bir kod yolunu inceleyen ajana yön verir. İstekten gerçek etkiye ve çağırana bildirilen sonuca kadar ilerler. Hata dönüşlerini, kilit beklemelerini ve disk ile bellek arasındaki güncelleme sırasını inceler. Örnek olay, servis çalışırken bir alan adının açılmaya devam etmesidir. Bulguyu çağıran kod ve kurtarma yollarıyla karşılaştırmayı, dosya ve satırla gerekçelendirmeyi ister. Yalnızca kaynak incelemesi istenen işlerde çalışma zamanı varsayımlarını açıkça belirtir.
+
+Doğrulama: skill-creator paketinin quick_validate.py aracı başarılı oldu. Gereken PyYAML geçici dizine yüklendi. Dosya üstbilgi dahil 255 kelimedir. CoreBlock uygulaması ve servisleri çalıştırılmadı. Bu doğrulama skill biçimini kapsar; ajan davranışı üzerinde karşılaştırmalı ölçüm yapılmadı.
