@@ -3,22 +3,18 @@ use std::path::Path;
 
 use crate::util::{escape_html, format_duration};
 
-pub const DEFAULT_TEXT: &str = "Bu alan adı CoreBlock tarafından engellendi.
-
-Buraya kendi mesajını yazabilirsin:
-C:\\ProgramData\\CoreBlock\\text\\block.txt
-
-Engeli kaldırmak için uygulamayı aç ve kilit ekranındaki adımları izle.";
+pub const DEFAULT_TEXT: &str =
+    "CoreBlock blocked this domain. Open CoreBlock to review your rules or request an unlock.";
 
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 
 const TEMPLATE: &str = r#"<!doctype html>
-<html lang="tr">
+<html lang="en-US">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<title>CoreBlock &middot; Engellendi</title>
+<title>CoreBlock &middot; Blocked</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -54,42 +50,33 @@ const TEMPLATE: &str = r#"<!doctype html>
 <body>
   <main class="card">
     <span class="badge"><span class="dot"></span> CoreBlock</span>
-    <h1>Bu site engellendi</h1>
+    <h1>Site blocked</h1>
     <div class="domain">{{DOMAIN}}</div>
     <div class="rule"></div>
     <div class="text">{{TEXT}}</div>
     <div class="footer">
-      <span class="hint">Bu sayfa bilgisayarında çalışan CoreBlock servisi tarafından gösterildi.</span>
+      <span class="hint">Blocked by the CoreBlock service on this computer.</span>
       <span class="lock">{{LOCK}}</span>
     </div>
-    <div class="footer"><span class="brand">COREBLOCK &middot; YEREL ENGELLEME</span></div>
+    <div class="footer"><span class="brand">COREBLOCK &middot; LOCAL PROTECTION</span></div>
   </main>
 </body>
 </html>
 "#;
 
 /// Metin dosyasını okur; UTF-8/UTF-16 BOM algılar, 1 MB ile sınırlar.
-pub fn read_text(path: Option<&str>) -> String {
-    let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
-        return DEFAULT_TEXT.to_string();
-    };
-    let path = Path::new(path);
-    let Ok(meta) = fs::metadata(path) else {
-        return DEFAULT_TEXT.to_string();
-    };
-    if !meta.is_file() {
-        return DEFAULT_TEXT.to_string();
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read};
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::other("Choose a regular file"));
     }
-    if meta.len() > MAX_TEXT_BYTES {
-        return format!(
-            "{} [metin dosyası 1 MB sınırını aştığı için kısaltıldı]",
-            DEFAULT_TEXT
-        );
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(Error::other("Text exceeds 1 MB"));
     }
-    let Ok(bytes) = fs::read(path) else {
-        return DEFAULT_TEXT.to_string();
-    };
-    decode_text(&bytes)
+    Ok(decode_text(&bytes))
 }
 
 fn decode_text(bytes: &[u8]) -> String {
@@ -122,20 +109,20 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 pub fn render(domain: &str, text: &str, locked_until: Option<i64>, now: i64) -> String {
     let lock = match locked_until {
         Some(until) if until > now => {
-            format!("Kilit: {} sonra açılabilir", format_duration(until - now))
+            format!("Lock can open in {}", format_duration(until - now))
         }
         _ => String::new(),
     };
     TEMPLATE
         .replace("{{DOMAIN}}", &escape_html(domain))
-        .replace("{{TEXT}}", &escape_html(text))
         .replace("{{LOCK}}", &escape_html(&lock))
+        .replace("{{TEXT}}", &escape_html(text))
 }
 
 /// Proxy'nin ürettiği küçük yardımcı sayfalar (sağlık, hata).
 pub fn simple_page(title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
+        "<!doctype html><html lang=\"en-US\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{t}</title><style>body{{background:#0b0f17;color:#e8eefc;\
          font-family:'Segoe UI',system-ui,sans-serif;display:flex;min-height:100vh;\
@@ -156,5 +143,20 @@ mod tests {
         let html = render("abc1.com", "<script>alert(1)</script>", None, 0);
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;"));
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+    #[test]
+    fn bounded_read_and_literal_placeholders() {
+        let path = std::env::temp_dir().join(format!("cb-text-{}", rand::random::<u64>()));
+        fs::write(&path, [0xfe, 0xff, 0, 65]).unwrap();
+        assert_eq!(read_text(&path).unwrap(), "A");
+        fs::write(&path, vec![0; MAX_TEXT_BYTES as usize + 1]).unwrap();
+        assert!(read_text(&path).is_err());
+        fs::remove_file(path).unwrap();
+        assert!(render("example.com", "{{LOCK}}", None, 0).contains(">{{LOCK}}</div>"));
     }
 }

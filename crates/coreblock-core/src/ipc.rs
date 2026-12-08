@@ -27,11 +27,15 @@ pub enum Request {
         password: String,
     },
     UnlockCancel,
+    SetOpenOnBlock {
+        enabled: bool,
+    },
     SetUpstream {
         mode: String,
         addr: Option<String>,
     },
     RestorePolicies,
+    ResumePolicies,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,6 +86,8 @@ pub struct StatusData {
     pub locked_until: Option<i64>,
     pub cooldown_minutes: u32,
     pub pending_unlock_at: Option<i64>,
+    #[serde(default)]
+    pub requested_at: Option<i64>,
     pub pending_remaining: Option<i64>,
     pub recovery_available: bool,
     pub upstream_mode: String,
@@ -90,6 +96,8 @@ pub struct StatusData {
     pub last_block_domain: Option<String>,
     pub last_block_at: i64,
     pub block_seq: u64,
+    #[serde(default)]
+    pub notification_domain: Option<String>,
     pub blocked_total: u64,
     pub started_at: i64,
     pub now: i64,

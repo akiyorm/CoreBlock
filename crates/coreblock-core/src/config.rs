@@ -19,14 +19,22 @@ pub struct Config {
     pub proxy_port: u16,
     pub blocked_domains: Vec<String>,
     pub block_text_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_text_snapshot: Option<String>,
     pub open_text_on_block: bool,
     pub notify_cooldown_secs: u64,
     pub upstream: Upstream,
     pub lock: Lock,
     pub policies: PolicyBackup,
+    #[serde(skip_serializing_if = "is_false")]
+    pub policy_suspended: bool,
     pub stats: Stats,
     /// HMAC-SHA256 over the canonical JSON with this field emptied.
     pub signature: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Default for Config {
@@ -37,10 +45,12 @@ impl Default for Config {
             blocked_domains: Vec::new(),
             block_text_path: None,
             open_text_on_block: true,
+            block_text_snapshot: None,
             notify_cooldown_secs: 45,
             upstream: Upstream::default(),
             lock: Lock::default(),
             policies: PolicyBackup::default(),
+            policy_suspended: false,
             stats: Stats::default(),
             signature: String::new(),
         }
@@ -127,7 +137,7 @@ impl Default for Upstream {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Lock {
     /// Unix saniye. Bu tarihten önce kilit açılamaz.
@@ -139,6 +149,8 @@ pub struct Lock {
     pub recovery_used: bool,
     /// Şifre doğrulandıktan sonra hesaplanan kesin açılma anı.
     pub pending_unlock_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<i64>,
 }
 
 impl Default for Lock {
@@ -150,6 +162,7 @@ impl Default for Lock {
             recovery_hash: None,
             recovery_used: false,
             pending_unlock_at: None,
+            requested_at: None,
         }
     }
 }
@@ -165,11 +178,9 @@ impl Lock {
             return Ok(());
         }
         match self.pending_unlock_at {
-            None => Err(
-                "Bu işlem kilitli. Önce şifreyle kilit açma isteği başlatmalısın.".to_string(),
-            ),
+            None => Err("Request an unlock before changing this setting.".to_string()),
             Some(at) if now < at => Err(format!(
-                "Bekleme süresi henüz dolmadı: {} kaldı.",
+                "Waiting period: {} remaining.",
                 format_duration(at - now)
             )),
             Some(_) => Ok(()),
@@ -187,6 +198,8 @@ pub struct PolicyBackup {
     pub applied: bool,
     /// İlk uygulamadan önceki değerler; kaldırırken geri yazılır.
     pub entries: Vec<PolicyEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub created_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,46 +218,86 @@ pub struct Stats {
     pub last_block_domain: Option<String>,
     pub last_block_at: i64,
     pub block_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_domain: Option<String>,
 }
 
 pub struct ConfigStore {
     path: PathBuf,
+    _writer: fs::File,
+    committed: Config,
     key: Vec<u8>,
     cfg: Config,
     pub load_warning: Option<String>,
 }
 
 impl ConfigStore {
-    pub fn load() -> Self {
-        let key = crypto::load_or_create_secret().unwrap_or_default();
-        let mut load_warning = None;
+    pub fn load() -> io::Result<Self> {
+        paths::ensure_dirs()?;
+        Self::load_in(&paths::data_dir())
+    }
 
-        let cfg = match read_verified(&paths::config_path(), &key) {
-            Some(cfg) => cfg,
-            None => match read_verified(&paths::config_backup_path(), &key) {
-                Some(cfg) => {
-                    load_warning =
-                        Some("Ana yapılandırma okunamadı; yedek kopya yüklendi.".to_string());
-                    cfg
-                }
-                None => {
-                    if paths::config_path().exists() {
-                        load_warning = Some(
-                            "Yapılandırma bozuk veya değiştirilmiş; varsayılanlar yüklendi."
-                                .to_string(),
-                        );
-                    }
-                    Config::default()
-                }
-            },
+    pub fn load_in(dir: &std::path::Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("writer.lock"))?;
+        writer.try_lock().map_err(io::Error::other)?;
+        let path = dir.join("config.json");
+        let backup = dir.join("config.bak.json");
+        let secret = dir.join("secret.key");
+        let first_run = !path.try_exists()? && !backup.try_exists()?;
+        if !first_run && !secret.try_exists()? {
+            return Err(io::Error::other(
+                "Missing signing key for existing configuration",
+            ));
+        }
+        let key = crypto::load_key_at(&secret)?;
+        let (mut cfg, mut load_warning) = if first_run {
+            (Config::default(), None)
+        } else if let Some((cfg, _)) = read_verified(&path, &key)? {
+            (cfg, None)
+        } else if let Some((cfg, _)) = read_verified(&backup, &key)? {
+            (
+                cfg,
+                Some("Recovered configuration from the verified backup".into()),
+            )
+        } else {
+            return Err(io::Error::other(
+                "No supported, signed configuration could be verified",
+            ));
         };
-
-        Self {
-            path: paths::config_path(),
+        let stats_path = path.with_extension("stats.json");
+        if stats_path.try_exists()? {
+            let signed = fs::read(stats_path).and_then(|b| {
+                serde_json::from_slice::<(Stats, String)>(&b).map_err(io::Error::other)
+            });
+            match signed {
+                Ok((stats, signature))
+                    if crypto::verify(
+                        &key,
+                        &serde_json::to_vec(&stats).map_err(io::Error::other)?,
+                        &signature,
+                    ) =>
+                {
+                    if stats.blocked_total >= cfg.stats.blocked_total {
+                        cfg.stats = stats;
+                    }
+                }
+                _ => load_warning = Some("Could not verify the latest block statistics".into()),
+            }
+        }
+        Ok(Self {
+            path,
+            _writer: writer,
             key,
+            committed: cfg.clone(),
             cfg,
             load_warning,
-        }
+        })
     }
 
     pub fn config(&self) -> &Config {
@@ -260,18 +313,45 @@ impl ConfigStore {
     }
 
     pub fn save(&mut self) -> io::Result<()> {
-        paths::ensure_dirs()?;
+        match self.persist() {
+            Ok(()) => {
+                self.committed.clone_from(&self.cfg);
+                Ok(())
+            }
+            Err(error) => {
+                self.cfg.clone_from(&self.committed);
+                Err(error)
+            }
+        }
+    }
 
+    pub fn save_stats(&mut self) -> io::Result<()> {
+        let stats = &self.cfg.stats;
+        let body = serde_json::to_vec(stats).map_err(io::Error::other)?;
+        let signed = serde_json::to_vec(&(stats, crypto::sign(&self.key, &body)))
+            .map_err(io::Error::other)?;
+        let path = self.path.with_extension("stats.json");
+        let tmp = path.with_extension("stats.tmp");
+        write_synced(&tmp, &signed)?;
+        fs::rename(tmp, path)?;
+        self.committed.stats.clone_from(stats);
+        Ok(())
+    }
+
+    fn persist(&mut self) -> io::Result<()> {
         self.cfg.signature.clear();
         let body = serde_json::to_vec(&self.cfg).map_err(io::Error::other)?;
         self.cfg.signature = crypto::sign(&self.key, &body);
 
         let full = serde_json::to_vec_pretty(&self.cfg).map_err(io::Error::other)?;
         let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, &full)?;
+        write_synced(&tmp, &full)?;
 
-        if self.path.exists() {
-            let _ = fs::copy(&self.path, paths::config_backup_path());
+        if let Some((_, previous)) = read_verified(&self.path, &self.key)? {
+            let backup = self.path.with_extension("bak.json");
+            let pending = backup.with_extension("tmp");
+            write_synced(&pending, &previous)?;
+            fs::rename(pending, backup)?;
         }
         fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -293,22 +373,98 @@ impl ConfigStore {
     }
 }
 
-fn read_verified(path: &std::path::Path, key: &[u8]) -> Option<Config> {
-    let bytes = fs::read(path).ok()?;
-    let mut cfg: Config = serde_json::from_slice(&bytes).ok()?;
-    let signature = cfg.signature.clone();
-    if signature.is_empty() {
-        return None;
+fn write_synced(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn read_verified(path: &std::path::Path, key: &[u8]) -> io::Result<Option<(Config, Vec<u8>)>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Ok(mut cfg) = serde_json::from_slice::<Config>(&bytes) else {
+        return Ok(None);
+    };
+    if cfg.version != CONFIG_VERSION {
+        return Err(io::Error::other("Unsupported config version"));
     }
-    cfg.signature.clear();
-    let body = serde_json::to_vec(&cfg).ok()?;
+    let signature = std::mem::take(&mut cfg.signature);
+    let body = serde_json::to_vec(&cfg).map_err(io::Error::other)?;
     if !crypto::verify(key, &body, &signature) {
-        return None;
+        return Ok(None);
     }
     cfg.signature = signature;
-    Some(cfg)
+    Ok(Some((cfg, bytes)))
 }
 
 pub fn now_or_zero() -> i64 {
     unix_now()
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn failed_commit_rolls_back_and_preserves_verified_backup() {
+        let dir = std::env::temp_dir().join(format!("cb-store-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let cfg = Config::default();
+        let writer = fs::File::create(dir.join("writer.lock")).unwrap();
+        let mut store = ConfigStore {
+            path: path.clone(),
+            key: vec![2; 32],
+            committed: cfg.clone(),
+            cfg,
+            _writer: writer,
+            load_warning: None,
+        };
+        store.save().unwrap();
+        store.cfg.add_domain("example.com").unwrap();
+        store.save().unwrap();
+        let backup = dir.join("config.bak.json");
+        let original = fs::read(&backup).unwrap();
+        fs::write(&path, b"damaged").unwrap();
+        store.save().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        store.cfg.blocked_domains.clear();
+        assert!(store.save().is_err());
+        assert!(store.cfg.domain_set().is_blocked("example.com"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod signed_schema_tests {
+    use super::*;
+    #[test]
+    fn version_one_without_optional_fields_verifies() {
+        let key = [8; 32];
+        let mut old = Config::default();
+        old.add_domain("example.net").unwrap();
+        let canonical = serde_json::to_vec(&old).unwrap();
+        let text = String::from_utf8(canonical.clone()).unwrap();
+        for key in ["requested_at", "block_text_snapshot", "notification_domain"] {
+            assert!(!text.contains(key));
+        }
+        old.signature = crypto::sign(&key, &canonical);
+        let path = std::env::temp_dir().join(format!("coreblock-signed-{}", rand::random::<u64>()));
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(read_verified(&path, &key)
+            .unwrap()
+            .unwrap()
+            .0
+            .domain_set()
+            .is_blocked("example.net"));
+        old.version += 1;
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(read_verified(&path, &key).is_err());
+        fs::remove_file(path).unwrap();
+    }
 }

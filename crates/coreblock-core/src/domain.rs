@@ -1,21 +1,6 @@
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// Public suffix listesinin küçük ama pratik bir alt kümesi. Amaç, kullanıcının
-/// yanlışlıkla "com" veya "com.tr" gibi tüm interneti kilitleyen bir girdi
-/// eklemesini engellemek.
-const PUBLIC_SUFFIXES: &[&str] = &[
-    "com.tr", "net.tr", "org.tr", "gov.tr", "edu.tr", "av.tr", "bel.tr", "biz.tr", "info.tr",
-    "k12.tr", "name.tr", "pol.tr", "tel.tr", "tsk.tr", "tv.tr", "web.tr", "gen.tr", "co.uk",
-    "org.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "me.uk", "net.uk", "sch.uk", "com.au",
-    "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au", "co.nz", "net.nz", "org.nz",
-    "govt.nz", "ac.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "com.br", "net.br",
-    "org.br", "gov.br", "edu.br", "co.in", "net.in", "org.in", "firm.in", "gen.in", "ind.in",
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.mx", "com.ar", "com.co", "com.es",
-    "co.za", "org.za", "com.ua", "co.il", "org.il", "com.sg", "com.hk", "com.tw", "com.my",
-    "co.id", "co.th", "com.ph", "com.vn", "com.pk", "com.eg", "com.sa", "com.ae",
-];
-
 #[derive(Debug, Clone, Default)]
 pub struct DomainSet {
     exact: HashSet<String>,
@@ -66,7 +51,7 @@ impl DomainSet {
 pub fn normalize(input: &str) -> Result<String, String> {
     let raw = input.trim();
     if raw.is_empty() {
-        return Err("Alan adı boş olamaz.".to_string());
+        return Err("Domain is empty.".to_string());
     }
 
     let mut s = raw.to_lowercase();
@@ -78,104 +63,66 @@ pub fn normalize(input: &str) -> Result<String, String> {
         s = rest.to_string();
     }
 
-    // kullanıcı bilgisi
-    if let Some(p) = s.rfind('@') {
-        s = s[p + 1..].to_string();
-    }
+    let authority = s.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let (host, _) = authority_parts(authority, 80).ok_or("Invalid host or port")?;
+    finish_host(&host)
+}
 
-    // yol / sorgu / parça
-    if let Some(p) = s.find(|c| c == '/' || c == '?' || c == '#') {
-        s.truncate(p);
+pub fn authority_parts(value: &str, default_port: u16) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (ip, suffix) = rest.split_once(']')?;
+        ip.parse::<Ipv6Addr>().ok()?;
+        (
+            ip,
+            if suffix.is_empty() {
+                default_port
+            } else {
+                suffix.strip_prefix(':')?.parse().ok()?
+            },
+        )
+    } else if value.parse::<Ipv6Addr>().is_ok() {
+        (value, default_port)
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        (host, port.parse().ok()?)
+    } else {
+        (value, default_port)
+    };
+    let host = canonical(host)?;
+    if port == 0 {
+        return None;
     }
+    Some((host, port))
+}
 
-    // port (IPv6 köşeli parantezli)
-    if s.starts_with('[') {
-        if let Some(end) = s.find(']') {
-            let host = s[1..end].to_string();
-            return finish_host(&host);
-        }
-        return Err("Geçersiz IPv6 adresi.".to_string());
+fn canonical(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip.to_canonical().to_string());
     }
-    if s.matches(':').count() == 1 {
-        if let Some((host, port)) = s.rsplit_once(':') {
-            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-                s = host.to_string();
-            }
-        }
-    }
-
-    finish_host(&s)
+    let host = idna::domain_to_ascii(host).ok()?.to_ascii_lowercase();
+    (host == "localhost" || is_valid_hostname(&host)).then_some(host)
 }
 
 fn finish_host(s: &str) -> Result<String, String> {
-    let mut host = s.trim().trim_end_matches('.').to_string();
-    if host.is_empty() {
-        return Err("Alan adı boş olamaz.".to_string());
-    }
-
-    if is_ip_literal(&host) {
-        if host == "127.0.0.1" || host == "::1" {
-            return Err("Yerel adresler engellenemez.".to_string());
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        let mapped_loopback = matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|a| a.is_loopback()));
+        if ip.is_loopback() || mapped_loopback {
+            return Err("Cannot block loopback".into());
         }
-        return Ok(host);
+        return Ok(ip.to_string());
     }
-
-    // Unicode -> punycode
-    if !host.is_ascii() {
-        host = idna::domain_to_ascii(&host).map_err(|_| "Geçersiz alan adı.".to_string())?;
-        host = host.trim_end_matches('.').to_string();
+    if s == "localhost" || s.ends_with(".localhost") || psl::suffix_str(s) == Some(s) {
+        return Err("Choose a domain below a public suffix".into());
     }
-
-    if host == "localhost" {
-        return Err("Yerel adresler engellenemez.".to_string());
-    }
-    if host.len() > 253 {
-        return Err("Alan adı çok uzun.".to_string());
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 {
-        return Err("En az iki parçalı bir alan adı gir (örn. abc1.com).".to_string());
-    }
-    for label in &labels {
-        if label.is_empty() || label.len() > 63 {
-            return Err("Geçersiz alan adı.".to_string());
-        }
-        if !label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return Err("Alan adında geçersiz karakter var.".to_string());
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return Err("Alan adı parçası tire ile başlayıp bitemez.".to_string());
-        }
-    }
-
-    let suffix_len = labels.len();
-    let joined = labels.join(".");
-    if PUBLIC_SUFFIXES.contains(&joined.as_str()) || suffix_len < 2 {
-        return Err("Genel uzantılar (com, com.tr gibi) engellenemez; tam alan adı gir."
-            .to_string());
-    }
-
-    Ok(joined)
+    Ok(s.to_owned())
 }
 
 /// Host başlığı / SNI / CONNECT hedefi için toleranslı temizlik.
 pub fn normalize_host(input: &str) -> String {
-    let mut s = input.trim().to_lowercase();
-    if s.starts_with('[') {
-        if let Some(end) = s.find(']') {
-            s = s[1..end].to_string();
-        }
-    } else if s.matches(':').count() == 1 {
-        if let Some((host, port)) = s.rsplit_once(':') {
-            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-                s = host.to_string();
-            }
-        }
-    }
-    s.trim_end_matches('.').to_string()
+    authority_parts(input.trim(), 80)
+        .map(|(host, _)| host)
+        .unwrap_or_default()
 }
 
 pub fn is_ip_literal(host: &str) -> bool {
@@ -197,8 +144,7 @@ pub fn is_valid_hostname(host: &str) -> bool {
     labels.iter().all(|l| {
         !l.is_empty()
             && l.len() <= 63
-            && l.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             && !l.starts_with('-')
             && !l.ends_with('-')
     })
@@ -227,5 +173,25 @@ mod tests {
         assert!(!set.is_blocked("abc1.com.evil.net"));
         assert!(!set.is_blocked("xabc1.com"));
         assert!(!set.is_blocked("abc2.com"));
+    }
+}
+
+#[cfg(test)]
+mod boundaries {
+    use super::*;
+    #[test]
+    fn canonical_input_and_policy_agree() {
+        assert_eq!(
+            normalize("https://Example.com/path@wrong.net").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_host("BÜCHER.de."),
+            normalize("bücher.de").unwrap()
+        );
+        assert!(normalize("127.10.20.30").is_err());
+        assert!(normalize("github.io").is_err());
+        assert!(authority_parts("[::1]:oops", 80).is_none());
+        assert_eq!(normalize_host("[2001:0db8::1]"), "2001:db8::1");
     }
 }

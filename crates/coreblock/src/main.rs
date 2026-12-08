@@ -19,14 +19,18 @@ fn main() {
         Some("uninstall") => service::uninstall(),
         Some("run") => service::run_console(),
         Some("version") | Some("--version") => {
-            println!("CoreBlock {}", coreblock_core::VERSION)
+            println!("CoreBlock v{}", coreblock_core::VERSION)
         }
         Some("--help") | Some("-h") => {
             println!(
-                "CoreBlock {}\n\nKullanım:\n  CoreBlock            Arayüzü aç\n  CoreBlock --service  Windows servisi olarak çalış (SCM)\n  CoreBlock run        Konsolda çalıştır (geliştirme)\n  CoreBlock install    Servisi kur ve başlat (yönetici)\n  CoreBlock uninstall  Servisi kaldır (yönetici)\n",
+                "CoreBlock v{}\n\nUsage:\n  CoreBlock            Open the desktop interface\n  CoreBlock --service  Run under the Windows service manager\n  CoreBlock run        Run in the console\n  CoreBlock install    Install and start the service (administrator)\n  CoreBlock uninstall  Remove the service (administrator)\n",
                 coreblock_core::VERSION
             )
         }
-        _ => ui::run(),
+        None => ui::run(),
+        Some(arg) => {
+            eprintln!("Unknown command: {arg}");
+            std::process::exit(2);
+        }
     }
 }

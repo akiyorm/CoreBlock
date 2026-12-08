@@ -14,13 +14,13 @@ pub fn format_duration(seconds: i64) -> String {
     let h = (s % 86_400) / 3_600;
     let m = (s % 3_600) / 60;
     if d > 0 {
-        format!("{d} gün {h:02} sa")
+        format!("{d}d {h:02}h")
     } else if h > 0 {
-        format!("{h} sa {m:02} dk")
+        format!("{h}h {m:02}m")
     } else if m > 0 {
-        format!("{m} dk {} sn", s % 60)
+        format!("{m}m {}s", s % 60)
     } else {
-        format!("{s} sn")
+        format!("{s}s")
     }
 }
 

@@ -12,18 +12,19 @@ use coreblock_core::blockpage;
 use coreblock_core::config::ConfigStore;
 use coreblock_core::paths;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
     SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
-    SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SERVICE_ALL_ACCESS,
     SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 
 use crate::app::App;
@@ -32,9 +33,7 @@ use crate::{ipc_server, policy, proxy};
 const SERVICE_NAME: &str = "CoreBlock";
 static STATUS_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
-struct ServiceCtx {
-    stop: Arc<AtomicBool>,
-}
+static SERVICE_STOP_FLAG: AtomicBool = AtomicBool::new(false);
 
 pub fn run_dispatcher() {
     let name = wide(SERVICE_NAME);
@@ -51,65 +50,88 @@ pub fn run_dispatcher() {
     let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
     if ok == 0 {
         let code = unsafe { GetLastError() };
-        eprintln!(
-            "Servis yöneticisine bağlanılamadı (kod {code}). Geliştirme için 'CoreBlock run' kullanın."
-        );
+        eprintln!("Cannot attach to the service manager: {code}");
+        std::process::exit(1);
+    }
+}
+
+static CONSOLE_STOP: AtomicBool = AtomicBool::new(false);
+unsafe extern "system" fn console_stop(signal: u32) -> i32 {
+    if signal <= 2 {
+        CONSOLE_STOP.store(true, Ordering::Release);
+        1
+    } else {
+        0
     }
 }
 
 pub fn run_console() {
-    let app = App::new();
+    // The release executable uses the Windows GUI subsystem and does not
+    // automatically inherit the launching terminal's console.
+    #[cfg(not(debug_assertions))]
+    unsafe {
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+    let app = App::new().unwrap_or_else(|e| {
+        eprintln!("Startup failed: {e}");
+        std::process::exit(1)
+    });
     println!(
-        "CoreBlock {} konsol modunda. Proxy: 127.0.0.1:{}",
+        "CoreBlock {} console mode. Proxy: 127.0.0.1:{}",
         coreblock_core::VERSION,
         app.proxy_port()
     );
-    println!("Durdurmak için Ctrl+C.");
-    run_app(app, Arc::new(AtomicBool::new(false)));
+    println!("Press Ctrl+C to stop.");
+    if unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_stop), 1) }
+        == 0
+    {
+        eprintln!("Cannot register console shutdown handler");
+        std::process::exit(1);
+    }
+    if let Err(e) = run_app(app, &CONSOLE_STOP) {
+        eprintln!("Startup failed: {e}");
+        std::process::exit(1);
+    }
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let name = wide(SERVICE_NAME);
-    let context = Box::new(ServiceCtx {
-        stop: Arc::new(AtomicBool::new(false)),
-    });
-    let context_ptr = Box::into_raw(context);
-
-    let handle =
-        RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(ctrl_handler), context_ptr as *const c_void);
+    SERVICE_STOP_FLAG.store(false, Ordering::Release);
+    let handle = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(ctrl_handler), ptr::null());
     if handle.is_null() {
         return;
     }
     STATUS_HANDLE.store(handle, Ordering::SeqCst);
     set_status(SERVICE_START_PENDING, 1, 15_000);
 
-    let app = App::new();
-    set_status(SERVICE_RUNNING, 0, 0);
-
-    run_app(app, (*context_ptr).stop.clone());
-
-    set_status(SERVICE_STOPPED, 0, 0);
+    let result = App::new().and_then(|app| run_app(app, &SERVICE_STOP_FLAG));
+    set_status_code(
+        SERVICE_STOPPED,
+        0,
+        0,
+        result.err().map_or(0, |e| e.raw_os_error().unwrap_or(1)) as u32,
+    );
     STATUS_HANDLE.store(ptr::null_mut(), Ordering::SeqCst);
-    drop(Box::from_raw(context_ptr));
 }
 
 unsafe extern "system" fn ctrl_handler(
     control: u32,
     _event_type: u32,
     _event_data: *mut c_void,
-    context: *mut c_void,
+    _context: *mut c_void,
 ) -> u32 {
-    if !context.is_null() {
-        let ctx = &*(context as *const ServiceCtx);
-        if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
-            ctx.stop.store(true, Ordering::SeqCst);
-            set_status(SERVICE_STOP_PENDING, 1, 10_000);
-        }
+    if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
+        SERVICE_STOP_FLAG.store(true, Ordering::Release);
+        set_status(SERVICE_STOP_PENDING, 1, 10_000);
     }
     0
 }
 
 fn set_status(state: u32, checkpoint: u32, wait_hint: u32) {
+    set_status_code(state, checkpoint, wait_hint, 0);
+}
+fn set_status_code(state: u32, checkpoint: u32, wait_hint: u32, error: u32) {
     let handle = STATUS_HANDLE.load(Ordering::SeqCst);
     if handle.is_null() {
         return;
@@ -123,7 +145,7 @@ fn set_status(state: u32, checkpoint: u32, wait_hint: u32) {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: controls,
-        dwWin32ExitCode: 0,
+        dwWin32ExitCode: error,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: checkpoint,
         dwWaitHint: wait_hint,
@@ -133,89 +155,57 @@ fn set_status(state: u32, checkpoint: u32, wait_hint: u32) {
     }
 }
 
-fn run_app(app: Arc<App>, stop: Arc<AtomicBool>) {
-    {
-        let app = app.clone();
-        thread::Builder::new()
-            .name("cb-proxy-supervisor".to_string())
-            .spawn(move || loop {
-                match proxy::start(app.clone()) {
-                    Ok(()) => break,
-                    Err(err) => {
-                        app.log
-                            .error(&format!("Proxy başlatılamadı: {err}; 5 sn sonra tekrar"));
-                        thread::sleep(Duration::from_secs(5));
-                    }
+fn run_app(app: Arc<App>, stop: &AtomicBool) -> std::io::Result<()> {
+    let proxy = proxy::start(app.clone())?;
+    let ipc = match ipc_server::start(app.clone()) {
+        Ok(ipc) => ipc,
+        Err(e) => {
+            app.shutdown.store(true, Ordering::Release);
+            let _ = proxy.join();
+            return Err(e);
+        }
+    };
+    set_status(SERVICE_RUNNING, 0, 0);
+    let enabled = std::env::var("COREBLOCK_NO_POLICY").as_deref() != Ok("1");
+    let mut next_policy = Instant::now();
+    let mut next_tick = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        if enabled && Instant::now() >= next_policy {
+            let mut store = app.store.write().unwrap();
+            if store.config().policy_suspended {
+                if let Err(e) = policy::restore(&mut store) {
+                    app.log.warn(&format!("Policy restore pending: {e}"));
                 }
-            })
-            .ok();
-    }
-
-    if let Err(err) = ipc_server::start(app.clone()) {
-        app.log.error(&format!("IPC başlatılamadı: {err}"));
-    }
-
-    {
-        let app = app.clone();
-        let policy_enabled = std::env::var("COREBLOCK_NO_POLICY").ok().as_deref() != Some("1");
-        thread::Builder::new()
-            .name("cb-policy".to_string())
-            .spawn(move || {
-                if !policy_enabled {
-                    app.log.info("Politika uygulaması devre dışı (COREBLOCK_NO_POLICY=1).");
-                    return;
+            } else {
+                let result = policy::ensure(&mut store);
+                app.policy_active.store(result.is_ok(), Ordering::Release);
+                if let Err(e) = result {
+                    app.log.warn(&format!("Policy update failed: {e}"));
                 }
-                let mut last_log: Option<Instant> = None;
-                loop {
-                    if app.shutdown.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let result = {
-                        let mut store = app.store.write().unwrap();
-                        policy::ensure(&mut store)
-                    };
-                    if let Err(err) = result {
-                        let should_log = last_log
-                            .map(|t| t.elapsed() > Duration::from_secs(60))
-                            .unwrap_or(true);
-                        if should_log {
-                            app.log.warn(&format!(
-                                "Tarayıcı politikaları uygulanamadı: {err}"
-                            ));
-                            last_log = Some(Instant::now());
-                        }
-                    }
-                    thread::sleep(Duration::from_secs(10));
-                }
-            })
-            .ok();
+            }
+            next_policy = Instant::now() + Duration::from_secs(10);
+        }
+        if Instant::now() >= next_tick {
+            app.tick();
+            next_tick = Instant::now() + Duration::from_secs(1);
+        }
+        thread::sleep(Duration::from_millis(100));
     }
-
-    {
-        let app = app.clone();
-        thread::Builder::new()
-            .name("cb-tick".to_string())
-            .spawn(move || {
-                while !app.shutdown.load(Ordering::SeqCst) {
-                    app.tick();
-                    thread::sleep(Duration::from_secs(1));
-                }
-            })
-            .ok();
-    }
-
-    while !stop.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(250));
-    }
-    app.shutdown.store(true, Ordering::SeqCst);
-    thread::sleep(Duration::from_millis(500));
+    app.shutdown.store(true, Ordering::Release);
+    app.close_connections();
+    ipc.join()
+        .map_err(|_| std::io::Error::other("IPC worker failed"))?;
+    proxy
+        .join()
+        .map_err(|_| std::io::Error::other("Proxy worker failed"))?;
+    app.store.write().unwrap().save()
 }
 
 pub fn install() {
     match install_inner() {
-        Ok(()) => println!("CoreBlock kuruldu ve servis başlatıldı."),
+        Ok(()) => println!("CoreBlock installed and started."),
         Err(err) => {
-            eprintln!("Kurulum hatası: {err}");
+            eprintln!("Installation failed: {err}");
             std::process::exit(1);
         }
     }
@@ -223,9 +213,9 @@ pub fn install() {
 
 pub fn uninstall() {
     match uninstall_inner() {
-        Ok(()) => println!("CoreBlock kaldırıldı."),
+        Ok(()) => println!("CoreBlock uninstalled."),
         Err(err) => {
-            eprintln!("Kaldırma hatası: {err}");
+            eprintln!("Uninstall failed: {err}");
             std::process::exit(1);
         }
     }
@@ -234,72 +224,193 @@ pub fn uninstall() {
 fn install_inner() -> Result<(), String> {
     let scm = open_scm()?;
 
-    let _ = stop_service(&scm);
-
-    let exe = std::env::current_exe().map_err(|e| format!("Geçerli dosya bulunamadı: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = PathBuf::from(r"C:\Program Files\CoreBlock");
-    fs::create_dir_all(&dir).map_err(|e| format!("Kurulum dizini oluşturulamadı: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join("CoreBlock.exe");
-    if !same_file(&exe, &target) {
-        fs::copy(&exe, &target)
-            .map_err(|e| format!("CoreBlock.exe kopyalanamadı (servis çalışıyor olabilir): {e}"))?;
-    }
-
-    paths::ensure_dirs().map_err(|e| format!("Veri dizini oluşturulamadı: {e}"))?;
-    let text_path = paths::default_text_path();
-    if !text_path.exists() {
-        if let Some(parent) = text_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Metin dizini oluşturulamadı: {e}"))?;
-        }
-        fs::write(&text_path, blockpage::DEFAULT_TEXT)
-            .map_err(|e| format!("Varsayılan metin yazılamadı: {e}"))?;
-    }
+    let _install_lock = installation_lock(&dir)?;
+    paths::ensure_dirs().map_err(|e| e.to_string())?;
     apply_acls()?;
-
-    if let Some(service) = open_service(&scm, SERVICE_ALL_ACCESS) {
-        unsafe {
-            DeleteService(service.0);
-        }
-        thread::sleep(Duration::from_millis(800));
+    match fs::File::create_new(paths::default_text_path()) {
+        Ok(mut f) => std::io::Write::write_all(&mut f, blockpage::DEFAULT_TEXT.as_bytes())
+            .map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.to_string()),
     }
+    let existing = open_service(&scm, SERVICE_ALL_ACCESS)?;
+    let running = match existing.as_ref() {
+        Some(s) => service_state(s)? != SERVICE_STOPPED,
+        None => false,
+    };
+    let previous = target.with_extension("exe.previous");
+    if previous.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!(
+            "An interrupted installation has a backup at {}. Recover it before retrying.",
+            previous.display()
+        ));
+    }
+    let replace = !same_file(&exe, &target);
+    let mut backed_up = false;
+    let mut installed = false;
+    let mut created = None;
+    let mut start_attempted = false;
+    let mut restore_on_error = false;
+    if running {
+        stop_service(&scm)?;
+    }
+    let result = (|| -> Result<(), String> {
+        if replace {
+            if target.try_exists().map_err(|e| e.to_string())? {
+                fs::rename(&target, &previous).map_err(|e| e.to_string())?;
+                backed_up = true;
+            }
+            installed = true;
+            fs::copy(&exe, &target).map_err(|e| e.to_string())?;
+        }
+        let service = if let Some(s) = &existing {
+            s
+        } else {
+            let service = created.insert(create_service(&scm, &target)?);
+            set_recovery(service)?;
+            service
+        };
+        let store = ConfigStore::load().map_err(|e| e.to_string())?;
+        restore_on_error = !store.config().policies.applied;
+        drop(store);
+        start_attempted = true;
+        start_service(service)?;
+        policy::set_run_entry(Some(&format!("\"{}\"", target.display())))
+    })();
+    if let Err(error) = result {
+        let rollback = (|| -> Result<(), String> {
+            if start_attempted {
+                stop_service(&scm)?;
+            }
+            if start_attempted && restore_on_error {
+                let mut store = ConfigStore::load().map_err(|e| e.to_string())?;
+                policy::restore(&mut store)?;
+            }
+            if let Some(s) = created {
+                if unsafe { DeleteService(s.0) } == 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+            }
+            if installed && target.try_exists().map_err(|e| e.to_string())? {
+                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            }
+            if backed_up {
+                fs::rename(&previous, &target).map_err(|e| e.to_string())?;
+            }
+            if running {
+                if let Some(s) = &existing {
+                    start_service(s)?;
+                }
+            }
+            Ok(())
+        })();
+        return Err(match rollback {
+            Ok(()) => error,
+            Err(e) => format!("{error}. Rollback failed: {e}"),
+        });
+    }
+    if backed_up {
+        fs::remove_file(previous).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 
-    let service = create_service(&scm, &target)?;
-    let ok = unsafe { StartServiceW(service.0, 0, ptr::null()) };
-    if ok == 0 {
+fn installation_lock(dir: &std::path::Path) -> Result<fs::File, String> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("installer.lock"))
+        .map_err(|e| e.to_string())?;
+    f.try_lock().map_err(|e| format!("Installer busy: {e}"))?;
+    Ok(f)
+}
+
+fn service_state(service: &Service) -> Result<u32, String> {
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { QueryServiceStatus(service.0, &mut status) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(status.dwCurrentState)
+}
+
+fn start_service(service: &Service) -> Result<(), String> {
+    if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
         let code = unsafe { GetLastError() };
         if code != ERROR_SERVICE_ALREADY_RUNNING {
-            return Err(format!("Servis başlatılamadı, kod {code}"));
+            return Err(format!("Cannot start service: {code}"));
         }
     }
-
-    let _ = policy::set_run_entry(Some(&format!("\"{}\"", target.display())));
-    Ok(())
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match service_state(service)? {
+            SERVICE_RUNNING => return Ok(()),
+            SERVICE_STOPPED => return Err("Service stopped during startup".into()),
+            _ if Instant::now() >= deadline => return Err("Service startup timed out".into()),
+            _ => thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 fn uninstall_inner() -> Result<(), String> {
     let scm = open_scm()?;
-    let _ = stop_service(&scm);
+    let dir = PathBuf::from(r"C:\Program Files\CoreBlock");
+    let _install_lock = if dir.try_exists().map_err(|e| e.to_string())? {
+        Some(installation_lock(&dir)?)
+    } else {
+        None
+    };
+    stop_service(&scm)?;
 
-    {
-        let mut store = ConfigStore::load();
-        if let Err(err) = policy::restore(&mut store) {
-            eprintln!("Tarayıcı politikaları geri yüklenemedi: {err}");
-        }
-    }
+    let mut store = ConfigStore::load().map_err(|e| e.to_string())?;
+    policy::restore(&mut store)?;
 
-    if let Some(service) = open_service(&scm, SERVICE_ALL_ACCESS) {
+    if let Some(service) = open_service(&scm, SERVICE_ALL_ACCESS)? {
         if unsafe { DeleteService(service.0) } == 0 {
             let code = unsafe { GetLastError() };
-            return Err(format!("Servis silinemedi, kod {code}"));
+            return Err(format!("Cannot delete service: {code}"));
         }
     }
 
-    let _ = policy::set_run_entry(None);
-    println!(
-        "Veriler korundu: {} (tamamen silmek için bu klasörü elle kaldır).",
-        paths::data_dir().display()
-    );
+    policy::set_run_entry(None)?;
+    let target = dir.join("CoreBlock.exe");
+    match fs::remove_file(&target) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => {
+            if !same_file(
+                &std::env::current_exe().map_err(|e| e.to_string())?,
+                &target,
+            ) {
+                return Err(e.to_string());
+            }
+            let retired = dir.join(format!("CoreBlock-removed-{}.exe", std::process::id()));
+            fs::rename(&target, &retired).map_err(|e| e.to_string())?;
+            use windows_sys::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT,
+            };
+            if unsafe {
+                MoveFileExW(
+                    wide(&retired.to_string_lossy()).as_ptr(),
+                    ptr::null(),
+                    MOVEFILE_DELAY_UNTIL_REBOOT,
+                )
+            } == 0
+            {
+                return Err(format!(
+                    "Remove {} after exit: {}",
+                    retired.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+    }
+    println!("User data retained in {}.", paths::data_dir().display());
     Ok(())
 }
 
@@ -324,21 +435,40 @@ impl Drop for Service {
 }
 
 fn open_scm() -> Result<Scm, String> {
-    let handle = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS) };
+    open_scm_with(SC_MANAGER_ALL_ACCESS)
+}
+
+fn open_scm_with(access: u32) -> Result<Scm, String> {
+    let handle = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), access) };
     if handle.is_null() {
-        Err("Servis yöneticisi açılamadı. Bu komutu yönetici olarak çalıştır.".to_string())
+        Err("Cannot open the service manager. Run as administrator.".to_string())
     } else {
         Ok(Scm(handle))
     }
 }
 
-fn open_service(scm: &Scm, access: u32) -> Option<Service> {
+/// Stops the installed service and waits for it to report STOPPED. A service
+/// that is not installed or already stopped counts as success, so a portable
+/// console run can still be closed from the tray.
+pub fn stop_installed() -> Result<(), String> {
+    let scm = open_scm_with(SC_MANAGER_CONNECT)?;
+    stop_service(&scm)
+}
+
+fn open_service(scm: &Scm, access: u32) -> Result<Option<Service>, String> {
     let name = wide(SERVICE_NAME);
     let handle = unsafe { OpenServiceW(scm.0, name.as_ptr(), access) };
     if handle.is_null() {
-        None
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ACCESS_DENIED {
+            return Err("Administrator privileges are required to stop the service.".into());
+        }
+        if code != windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST {
+            return Err(format!("Cannot open service: {code}"));
+        }
+        Ok(None)
     } else {
-        Some(Service(handle))
+        Ok(Some(Service(handle)))
     }
 }
 
@@ -365,14 +495,12 @@ fn create_service(scm: &Scm, exe: &PathBuf) -> Result<Service, String> {
     };
     if handle.is_null() {
         let code = unsafe { GetLastError() };
-        return Err(format!("Servis oluşturulamadı, kod {code}"));
+        return Err(format!("Cannot create service: {code}"));
     }
-    let service = Service(handle);
-    set_recovery(&service);
-    Ok(service)
+    Ok(Service(handle))
 }
 
-fn set_recovery(service: &Service) {
+fn set_recovery(service: &Service) -> Result<(), String> {
     let actions = [
         SC_ACTION {
             Type: SC_ACTION_RESTART,
@@ -394,27 +522,40 @@ fn set_recovery(service: &Service) {
         cActions: actions.len() as u32,
         lpsaActions: actions.as_ptr() as *mut SC_ACTION,
     };
-    unsafe {
+    if unsafe {
         ChangeServiceConfig2W(
             service.0,
             SERVICE_CONFIG_FAILURE_ACTIONS,
             &failure as *const _ as *const c_void,
-        );
+        )
+    } == 0
+    {
+        return Err(format!(
+            "Cannot configure service restart actions: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let flag = SERVICE_FAILURE_ACTIONS_FLAG {
         fFailureActionsOnNonCrashFailures: 1,
     };
-    unsafe {
+    if unsafe {
         ChangeServiceConfig2W(
             service.0,
             SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
             &flag as *const _ as *const c_void,
-        );
+        )
+    } == 0
+    {
+        return Err(format!(
+            "Cannot configure service recovery flag: {}",
+            std::io::Error::last_os_error()
+        ));
     }
+    Ok(())
 }
 
 fn stop_service(scm: &Scm) -> Result<(), String> {
-    let Some(service) = open_service(scm, SERVICE_STOP | SERVICE_QUERY_STATUS) else {
+    let Some(service) = open_service(scm, SERVICE_STOP | SERVICE_QUERY_STATUS)? else {
         return Ok(());
     };
     let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
@@ -422,16 +563,19 @@ fn stop_service(scm: &Scm) -> Result<(), String> {
     if ok == 0 {
         let code = unsafe { GetLastError() };
         if code != ERROR_SERVICE_NOT_ACTIVE {
-            // Servis zaten duruyorsa sorun değil.
+            return Err(format!("Cannot stop service: {code}"));
         }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mut current: SERVICE_STATUS = unsafe { std::mem::zeroed() };
         if unsafe { QueryServiceStatus(service.0, &mut current) } == 0 {
-            break;
+            return Err(std::io::Error::last_os_error().to_string());
         }
-        if current.dwCurrentState == SERVICE_STOPPED || Instant::now() > deadline {
+        if Instant::now() > deadline {
+            return Err("Service stop timed out".into());
+        }
+        if current.dwCurrentState == SERVICE_STOPPED {
             break;
         }
         thread::sleep(Duration::from_millis(200));
@@ -456,14 +600,7 @@ fn apply_acls() -> Result<(), String> {
     let text = paths::data_dir().join("text");
     if text.exists() {
         let text = text.to_string_lossy().to_string();
-        run_icacls(&[
-            &text,
-            "/grant",
-            "*S-1-5-32-545:(OI)(CI)M",
-            "/T",
-            "/C",
-            "/Q",
-        ])?;
+        run_icacls(&[&text, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/C", "/Q"])?;
     }
     Ok(())
 }
@@ -472,11 +609,11 @@ fn run_icacls(args: &[&str]) -> Result<(), String> {
     let status = Command::new("icacls")
         .args(args)
         .status()
-        .map_err(|e| format!("icacls çalıştırılamadı: {e}"))?;
+        .map_err(|e| format!("Cannot run icacls: {e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("icacls başarısız oldu (kod {:?})", status.code()))
+        Err(format!("icacls exited with {:?}", status.code()))
     }
 }
 
@@ -494,4 +631,118 @@ fn wide(value: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+pub fn trusted_server(pid: u32) -> bool {
+    use windows_sys::Win32::System::Services::{
+        QueryServiceStatusEx, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS,
+    };
+    let handle = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+    if handle.is_null() {
+        return false;
+    }
+    match open_service(&Scm(handle), SERVICE_QUERY_STATUS) {
+        Ok(Some(service)) => {
+            let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+            let mut needed = 0;
+            if unsafe {
+                QueryServiceStatusEx(
+                    service.0,
+                    SC_STATUS_PROCESS_INFO,
+                    (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+                    std::mem::size_of_val(&status) as u32,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return false;
+            }
+            if status.dwProcessId != 0 {
+                return status.dwProcessId == pid;
+            }
+        }
+        Ok(None) => (),
+        Err(_) => return false,
+    }
+    same_user_console(pid).unwrap_or(false)
+}
+
+// Development servers must be the same executable, running as the UI user.
+fn same_user_console(pid: u32) -> std::io::Result<bool> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
+        System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+    type Handle = windows_sys::Win32::Foundation::HANDLE;
+    fn user_info(process: Handle) -> std::io::Result<Vec<usize>> {
+        let mut handle = ptr::null_mut();
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
+        let mut size = 0;
+        unsafe {
+            GetTokenInformation(
+                token.as_raw_handle() as _,
+                TokenUser,
+                ptr::null_mut(),
+                0,
+                &mut size,
+            );
+        }
+        if size == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut data = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle() as _,
+                TokenUser,
+                data.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(data)
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return Ok(false);
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
+    let mut path = vec![0u16; 32768];
+    let mut size = path.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            process.as_raw_handle() as _,
+            0,
+            path.as_mut_ptr(),
+            &mut size,
+        )
+    } == 0
+    {
+        return Ok(false);
+    }
+    let peer = PathBuf::from(std::ffi::OsString::from_wide(&path[..size as usize]));
+    if !same_file(&peer, &std::env::current_exe()?) {
+        return Ok(false);
+    }
+    let server = user_info(process.as_raw_handle() as _)?;
+    let client = user_info(unsafe { GetCurrentProcess() })?;
+    Ok(unsafe {
+        EqualSid(
+            (*(server.as_ptr() as *const TOKEN_USER)).User.Sid,
+            (*(client.as_ptr() as *const TOKEN_USER)).User.Sid,
+        )
+    } != 0)
 }

@@ -14,17 +14,25 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// HMAC anahtarını yükler; yoksa 32 baytlık yeni bir anahtar üretir.
 pub fn load_or_create_secret() -> io::Result<Vec<u8>> {
-    let path = paths::secret_path();
-    if path.exists() {
-        let key = fs::read(&path)?;
-        if key.len() >= 16 {
+    paths::ensure_dirs()?;
+    load_key_at(&paths::secret_path())
+}
+
+pub(crate) fn load_key_at(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    if path.try_exists()? {
+        use std::io::Read;
+        let mut key = Vec::with_capacity(33);
+        fs::File::open(path)?.take(33).read_to_end(&mut key)?;
+        if key.len() == 32 {
             return Ok(key);
         }
+        return Err(io::Error::other("Invalid signing key length"));
     }
-    paths::ensure_dirs()?;
     let mut key = vec![0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    fs::write(&path, &key)?;
+    OsRng.try_fill_bytes(&mut key).map_err(io::Error::other)?;
+    let mut f = fs::File::create_new(&path)?;
+    std::io::Write::write_all(&mut f, &key)?;
+    f.sync_all()?;
     Ok(key)
 }
 
@@ -48,7 +56,7 @@ pub fn hash_secret(value: &str) -> Result<String, String> {
     Argon2::default()
         .hash_password(value.as_bytes(), &salt)
         .map(|h| h.to_string())
-        .map_err(|e| format!("Şifre özeti oluşturulamadı: {e}"))
+        .map_err(|e| format!("Cannot hash credential: {e}"))
 }
 
 pub fn verify_secret(hash: &str, value: &str) -> bool {
